@@ -29,6 +29,7 @@
 #include <linux/bitops.h>
 #include <linux/compiler.h>
 #include <linux/iopoll.h>
+#include <linux/remoteproc/qcom_rproc.h>
 
 #define ADSP_DOMAIN_ID (0)
 #define MDSP_DOMAIN_ID (1)
@@ -291,6 +292,8 @@ struct fastrpc_invoke_ctx {
 	struct list_head node; /* list of ctxs */
 	struct completion work;
 	struct work_struct put_work;
+	/* on fastrpc_ssr[].ctxs while its put waits for the DSP to shut down */
+	struct list_head deferred_node;
 	struct fastrpc_msg msg;
 	struct fastrpc_user *fl;
 	union fastrpc_remote_arg *rpra;
@@ -618,6 +621,26 @@ static void fastrpc_user_put(struct fastrpc_user *fl)
 	kref_put(&fl->refcount, fastrpc_user_free);
 }
 
+/*
+ * fastrpc_rpmsg_remove() runs from rproc_stop_subdevices(), before the
+ * remote processor is powered off, so the DSP may still access the buffers
+ * and maps of the contexts that were in flight. Their DSP-response put is
+ * deferred until QCOM_SSR_AFTER_SHUTDOWN, sent once the DSP is off. The
+ * notifier is per domain and lives as long as the module, as that event
+ * comes after the channel has been removed.
+ */
+#define FASTRPC_SSR_DOMAINS	(GDSP_DOMAIN_ID + 1)
+
+static struct fastrpc_ssr {
+	struct notifier_block nb;
+	void *handle;
+	spinlock_t lock;
+	struct list_head ctxs;
+} fastrpc_ssr[FASTRPC_SSR_DOMAINS];
+static DEFINE_MUTEX(fastrpc_ssr_mutex);
+
+static void fastrpc_ssr_register(int domain_id);
+
 static void fastrpc_context_free(struct kref *ref)
 {
 	struct fastrpc_invoke_ctx *ctx;
@@ -635,6 +658,15 @@ static void fastrpc_context_free(struct kref *ref)
 	if (!list_empty(&ctx->node))
 		list_del_init(&ctx->node);
 	spin_unlock(&fl->lock);
+
+	/* Freed by another path while its deferred put was still waiting */
+	if (!list_empty(&ctx->deferred_node)) {
+		struct fastrpc_ssr *ssr = &fastrpc_ssr[cctx->domain_id];
+
+		spin_lock_irqsave(&ssr->lock, flags);
+		list_del_init(&ctx->deferred_node);
+		spin_unlock_irqrestore(&ssr->lock, flags);
+	}
 
 	for (i = 0; i < ctx->nbufs; i++)
 		fastrpc_map_put(ctx->maps[i]);
@@ -826,6 +858,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 	ctx->cctx = cctx;
 	init_completion(&ctx->work);
 	INIT_WORK(&ctx->put_work, fastrpc_context_put_wq);
+	INIT_LIST_HEAD(&ctx->deferred_node);
 
 	spin_lock(&user->lock);
 	list_add_tail(&ctx->node, &user->pending);
@@ -3000,6 +3033,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	spin_lock_init(&data->lock);
 	idr_init(&data->ctx_idr);
 	data->domain_id = domain_id;
+	fastrpc_ssr_register(domain_id);
 	data->rpdev = rpdev;
 	dev_set_drvdata(&rpdev->dev, data);
 
@@ -3039,6 +3073,107 @@ err_free_data:
 	return err;
 }
 
+static const char *fastrpc_ssr_name(int domain_id)
+{
+	switch (domain_id) {
+	case ADSP_DOMAIN_ID:
+		return "lpass";
+	case CDSP_DOMAIN_ID:
+		return "cdsp";
+	case MDSP_DOMAIN_ID:
+		return "mpss";
+	case SDSP_DOMAIN_ID:
+		return "dsps";
+	default:
+		return NULL;
+	}
+}
+
+static int fastrpc_ssr_notify(struct notifier_block *nb, unsigned long event,
+			      void *data)
+{
+	struct fastrpc_ssr *ssr = container_of(nb, struct fastrpc_ssr, nb);
+	struct qcom_ssr_notify_data *notify = data;
+	struct fastrpc_invoke_ctx *ctx;
+	unsigned long flags;
+	int count = 0;
+
+	if (event != QCOM_SSR_AFTER_SHUTDOWN)
+		return NOTIFY_DONE;
+
+	spin_lock_irqsave(&ssr->lock, flags);
+	while (!list_empty(&ssr->ctxs)) {
+		ctx = list_first_entry(&ssr->ctxs, struct fastrpc_invoke_ctx,
+				       deferred_node);
+		list_del_init(&ctx->deferred_node);
+		/* Skip a context that another path is freeing right now */
+		if (!kref_get_unless_zero(&ctx->refcount))
+			continue;
+		spin_unlock_irqrestore(&ssr->lock, flags);
+
+		fastrpc_context_schedule_put_work(ctx);
+		fastrpc_context_put(ctx);
+		count++;
+
+		spin_lock_irqsave(&ssr->lock, flags);
+	}
+	spin_unlock_irqrestore(&ssr->lock, flags);
+
+	if (count)
+		pr_info("fastrpc: %s shut down, released %d deferred contexts\n",
+			notify->name, count);
+
+	return NOTIFY_OK;
+}
+
+static void fastrpc_ssr_register(int domain_id)
+{
+	struct fastrpc_ssr *ssr = &fastrpc_ssr[domain_id];
+	const char *name = fastrpc_ssr_name(domain_id);
+	void *handle;
+
+	if (!name)
+		return;
+
+	mutex_lock(&fastrpc_ssr_mutex);
+	if (!ssr->handle) {
+		ssr->nb.notifier_call = fastrpc_ssr_notify;
+		handle = qcom_register_ssr_notifier(name, &ssr->nb);
+		if (IS_ERR(handle))
+			pr_warn("fastrpc: no SSR notifier for %s: %ld\n", name,
+				PTR_ERR(handle));
+		else
+			ssr->handle = handle;
+	}
+	mutex_unlock(&fastrpc_ssr_mutex);
+}
+
+/*
+ * Drop the DSP-response reference of @ctx, which will never get a response
+ * now that the channel is gone, once its DSP has shut down; right away if
+ * there is no SSR notifier for it. Called with ctx->fl->lock held, so it
+ * can't use fastrpc_context_schedule_put_work().
+ */
+static void fastrpc_context_put_after_shutdown(struct fastrpc_invoke_ctx *ctx)
+{
+	struct fastrpc_ssr *ssr = &fastrpc_ssr[ctx->cctx->domain_id];
+	unsigned long flags;
+
+	if (ctx->put_work_scheduled)
+		return;
+
+	if (!ssr->handle) {
+		ctx->put_work_scheduled = true;
+		schedule_work(&ctx->put_work);
+		return;
+	}
+
+	spin_lock_irqsave(&ssr->lock, flags);
+	if (list_empty(&ctx->deferred_node))
+		list_add_tail(&ctx->deferred_node, &ssr->ctxs);
+	spin_unlock_irqrestore(&ssr->lock, flags);
+}
+
 static void fastrpc_notify_users(struct fastrpc_user *user)
 {
 	struct fastrpc_invoke_ctx *ctx;
@@ -3047,7 +3182,7 @@ static void fastrpc_notify_users(struct fastrpc_user *user)
 	list_for_each_entry(ctx, &user->pending, node) {
 		ctx->retval = -EPIPE;
 		complete(&ctx->work);
-		fastrpc_context_schedule_put_work(ctx);
+		fastrpc_context_put_after_shutdown(ctx);
 	}
 	/*
 	 * Invoker ref for a parked context is released by fastrpc_user_free()
@@ -3056,7 +3191,7 @@ static void fastrpc_notify_users(struct fastrpc_user *user)
 	list_for_each_entry(ctx, &user->interrupted, node) {
 		ctx->retval = -EPIPE;
 		complete(&ctx->work);
-		fastrpc_context_schedule_put_work(ctx);
+		fastrpc_context_put_after_shutdown(ctx);
 	}
 	spin_unlock(&user->lock);
 }
@@ -3171,13 +3306,26 @@ static struct rpmsg_driver fastrpc_driver = {
 
 static int __init fastrpc_init(void)
 {
+	int i;
+
+	for (i = 0; i < FASTRPC_SSR_DOMAINS; i++) {
+		spin_lock_init(&fastrpc_ssr[i].lock);
+		INIT_LIST_HEAD(&fastrpc_ssr[i].ctxs);
+	}
+
 	return register_rpmsg_driver(&fastrpc_driver);
 }
 module_init(fastrpc_init);
 
 static void __exit fastrpc_exit(void)
 {
+	int i;
+
 	unregister_rpmsg_driver(&fastrpc_driver);
+	for (i = 0; i < FASTRPC_SSR_DOMAINS; i++)
+		if (fastrpc_ssr[i].handle)
+			qcom_unregister_ssr_notifier(fastrpc_ssr[i].handle,
+						     &fastrpc_ssr[i].nb);
 	/* Exported dma-bufs and open fastrpc files pin the module, none is left */
 	device_for_each_child_reverse(&platform_bus, NULL, fastrpc_cb_device_destroy);
 }
